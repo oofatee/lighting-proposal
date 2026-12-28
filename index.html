@@ -167,11 +167,14 @@ function bindSet(u,set){const{g,ex}=gains();set.tex.forEach((t,i)=>{gl.activeTex
 /* ---------- files ---------- */
 function status(t,p,retry){$('status').hidden=!t;$('stext').textContent=t||'';$('sbar').hidden=!!retry;$('sbar').style.setProperty('--p',(p||0)+'%');$('retry').hidden=!retry}
 const opt={colorSpaceConversion:'none',premultiplyAlpha:'none'};
-async function file(n){const r=await fetch('img/'+n);if(!r.ok)throw Error(n+' '+r.status);return createImageBitmap(await r.blob(),opt)}
+// big sharp layers are dropped the moment the visitor moves on, so the next place never waits behind them
+let sharp=new AbortController(),wanted=null;
+const later=f=>{wanted=f},free=()=>{busy=false;if(wanted){const f=wanted;wanted=null;setTimeout(f)}};
+async function file(n,signal){const r=await fetch('img/'+n,{signal,priority:signal?'low':'high'});if(!r.ok)throw Error(n+' '+r.status);return createImageBitmap(await r.blob(),opt)}
 const pre={};const atlas=id=>pre[id]||(pre[id]=file(id+'_s.webp').catch(e=>{delete pre[id];throw e}));
 async function small(id,d){const b=await atlas(id);delete pre[id];const w=b.width/2,h=b.height/4;const t=await Promise.all(G.map(async g=>{const i=d.atlas.indexOf(g);if(i<0)return null;const c=await createImageBitmap(b,(i%2)*w,(i>>1)*h,w,h);const x=tex(c);c.close();return x}));b.close();return{id,d,tex:t}}
-async function sharpen(set){if(maxT<5120||(matchMedia('(pointer:coarse)').matches&&Math.min(screen.width,screen.height)<900))return;const n=job;
- await Promise.all(G.map(async(g,i)=>{if(!set.d.layers[g])return;const b=await file(`${set.id}_${g}.webp`);if(n!==job||set.dead)return b.close();const old=set.tex[i];set.tex[i]=tex(b);b.close();gl.deleteTexture(old);set.stale=true;relight=dirty=true}));if(set.fbo&&!set.dead){gl.deleteTexture(set.img);gl.deleteFramebuffer(set.fbo);set.fbo=null}relight=dirty=true}
+async function sharpen(set){if(maxT<5120||(matchMedia('(pointer:coarse)').matches&&Math.min(screen.width,screen.height)<900))return;const n=job,{signal}=sharp;try{
+ await Promise.all(G.map(async(g,i)=>{if(!set.d.layers[g])return;const b=await file(`${set.id}_${g}.webp`,signal);if(n!==job||set.dead)return b.close();const old=set.tex[i];set.tex[i]=tex(b);b.close();gl.deleteTexture(old);set.stale=true;relight=dirty=true}));if(set.fbo&&!set.dead){gl.deleteTexture(set.img);gl.deleteFramebuffer(set.fbo);set.fbo=null}relight=dirty=true}catch(e){if(!signal.aborted)throw e}}
 function kill(s){if(!s||s.dead)return;s.dead=true;s.tex.forEach(t=>t&&gl.deleteTexture(t));if(s.fbo){gl.deleteTexture(s.img);gl.deleteFramebuffer(s.fbo)}if(s.vb)gl.deleteBuffer(s.vb)}
 let ib=null,ibN=0;
 async function geometry(set){const d=set.d,[w,h]=d.grid,b=await file(set.id+'_pos.png'),c=new OffscreenCanvas(w,h*2),x=c.getContext('2d',{willReadFrequently:true});x.drawImage(b,0,0);b.close();const p=x.getImageData(0,0,w,h*2).data,o=new Float32Array(w*h*3),[lo,hi]=d.bounds,n=w*h;
@@ -226,7 +229,7 @@ const lerpCam=(a,b,t)=>({eye:mix3(a.eye,b.eye,t),at:mix3(a.at,b.at,t),tv:mix(a.t
 const enter=id=>goView(last[id]||PLACES[id].rooms[0]);
 const turn=(a,b)=>a+((b-a+Math.PI)%TAU+TAU)%TAU-Math.PI;
 async function goPlace(id,instant){
- if(busy||(id===st.place&&!st.view&&flat))return;const n=++job;busy=true;setHover(null);room(null);
+ if(busy)return later(()=>goPlace(id,instant));if(id===st.place&&!st.view&&flat)return;const n=++job;busy=true;sharp.abort();sharp=new AbortController();setHover(null);room(null);
  const was=pano,p=PLACES[id],tm=setTimeout(()=>status('Lifting the ceiling off',45),350);
  try{
   const same=flat&&flat.id===p.f,s=same?flat:await loadFlat(p.f);clearTimeout(tm);if(n!==job)return kill(s);status('');
@@ -234,17 +237,17 @@ async function goPlace(id,instant){
   if(was){const e=DATA.views[v].p,near={eye:mix3(end.eye,[...e,1.6],.72),at:mix3(end.at,[...e,.6],.72),tv:end.tv};if(!same){kill(flat);flat=s}await run(1200,x=>{cam=lerpCam(near,end,ease(x));panoA=1-ease(clamp(x*2,0,1))});panoA=0;kill(was);pano=null}
   else if(!flat||instant){kill(flat);flat=s;cam=end}
   else{next=s;const a=cam,aEnd=lerpCam(a,end,.8),b0=lerpCam(end,a,.45);await run(1300,x=>{const e=ease(x);cam=lerpCam(a,aEnd,e);camB=lerpCam(b0,end,e);fadeB=ease(clamp((x-.3)/.4,0,1))});kill(flat);flat=next;next=null;cam=end;fadeB=0}
-  dirty=true;hash('above-'+id);busy=false;tagsFor();await sharpen(flat)
+  dirty=true;hash('above-'+id);free();tagsFor();await sharpen(flat)
  }catch(e){fail(e,n,()=>goPlace(id,instant))}finally{clearTimeout(tm);if(n===job)busy=false}}
 async function goView(id,keep){
- if(busy||!id||id===st.view)return;const n=++job;busy=true;setHover(null);room(null);const d=DATA.views[id],tm=setTimeout(()=>status('Stepping into '+d.name,45),350);
+ if(!id)return;if(busy)return later(()=>goView(id,keep));if(id===st.view)return;const n=++job;busy=true;sharp.abort();sharp=new AbortController();setHover(null);room(null);const d=DATA.views[id],tm=setTimeout(()=>status('Stepping into '+d.name,45),350);
  try{const s=await small(id,d);clearTimeout(tm);if(n!==job)return kill(s);status('');const old=pano,from=st.view,home=d.zone?Z[d.zone].id:'arrival',yaw=heading(d.p,d.at);
   st.place=home;st.view=id;last[home]=id;ui();$('tags').replaceChildren();tags=[];vel.x=vel.y=0;
   if(old){const y0=st.yaw,y1=keep?y0:turn(y0,yaw),p0=st.pitch;walk={to:s,dir:heading(DATA.views[from].p,d.p),x:0};await run(1000,x=>{walk.x=ease(x);st.yaw=mix(y0,y1,walk.x);if(!keep)st.pitch=mix(p0,-.04,walk.x)});walk=null;pano=s;kill(old)}
   else{pano=s;st.yaw=yaw;st.pitch=-.04;if(flat&&cam){const a=cam,e={eye:mix3(a.eye,[...d.p,1.6],.78),at:mix3(a.at,[...d.p,.8],.78),tv:a.tv};await run(1000,x=>{cam=lerpCam(a,e,x*x);panoA=ease(clamp((x-.5)*2,0,1))})}}
-  panoA=1;busy=false;tagsFor();hash(id);dirty=true;await sharpen(s);if(n===job)for(const v of d.to)atlas(v).catch(()=>{})
+  panoA=1;free();tagsFor();hash(id);dirty=true;await sharpen(s);if(n===job)for(const v of d.to)atlas(v).catch(()=>{})
  }catch(e){walk=null;fail(e,n,()=>{st.view=pano?st.view:null;goView(id)})}finally{clearTimeout(tm);if(n===job)busy=false}}
-function fail(e,n,again){console.error(e);if(n!==job)return;busy=false;status('This part did not load. Check the connection.',0,true);$('retry').onclick=()=>{status('');again()}}
+function fail(e,n,again){console.error(e);if(n!==job)return;busy=false;wanted=null;status('This part did not load. Check the connection.',0,true);$('retry').onclick=()=>{status('');again()}}
 const heading=(a,b)=>Math.atan2(-(b[0]-a[0]),-(b[1]-a[1]));
 const hash=h=>{try{history.replaceState(null,'','#'+h)}catch{}};
 
